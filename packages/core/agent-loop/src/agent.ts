@@ -39,6 +39,8 @@ import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import type { Context } from '@deepseek-ai/cordis'
 import { ReactLoopInbox, type InboxProjectionState } from './inbox.ts'
 import { RuntimeContextProjection } from './runtime-context.ts'
+import { SessionHistory } from './session-directory.ts'
+import { registerHistoryTools } from './history-tools.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
 
 /** Projected facts consumed by this driver; registration stays with the factory. */
@@ -126,6 +128,8 @@ export class ReactLoopAgent implements Agent {
   /** Surface generation at attachment or the preceding built request. */
   private requestSurfaceGeneration: number
   private readonly runtimeContext: RuntimeContextProjection
+  private readonly history?: SessionHistory
+  readonly historyCacheTokens?: number
   /** Process-local revision of assistant frames for this attached Session. */
   private assistantStreamRevision = 0
   private assistantAttemptCounter = 0
@@ -149,6 +153,12 @@ export class ReactLoopAgent implements Agent {
     this.inbox = new ReactLoopInbox(projections.inbox, session, this.dispatch)
     this.phase = { kind: 'idle', lastTurn }
     this.runtimeContext = new RuntimeContextProjection(this.ctx, session)
+    const budget = loopCtx.agentLoop.config.historyCacheTokens
+    if (budget !== undefined) {
+      this.historyCacheTokens = budget
+      this.history = new SessionHistory(session, budget)
+      registerHistoryTools(this.ctx, this.history)
+    }
   }
 
   get status(): AgentStatus {
@@ -376,6 +386,7 @@ export class ReactLoopAgent implements Agent {
           }
           throw error
         } finally {
+          if (this.history) this.history.step = undefined
           stopRecovery()
           this.session.append('step/end', { turn, step })
         }
@@ -463,7 +474,8 @@ export class ReactLoopAgent implements Agent {
         this.session.append('user/message', context, { surfaceOp: 'append' })
       }
       firstAttempt = false
-      const request = this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
+      const request = await this.buildRequest(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal, decision.toolStep)
+      signal.throwIfAborted()
       const live = new AssistantStreamAttempt(
         this.session.id,
         ++this.assistantAttemptCounter,
@@ -657,14 +669,15 @@ export class ReactLoopAgent implements Agent {
   }
 
   /** Log the resolved envelope and derive a frozen request from the admitted surface. */
-  private buildRequest(
+  private async buildRequest(
     config: LlmCallConfig,
     preparedCall: PreparedLlmCall | undefined,
     tools: GenerateOptions['tools'] & object,
     position: { turn: number; step: number },
     startsRequestSeries: boolean,
     signal: AbortSignal,
-  ): GenerateOptions {
+    toolStep: ToolStep,
+  ): Promise<GenerateOptions> {
     const { session } = this
     const surfaceGeneration = session.surface.contentGeneration
     const header = canonicalHeader({
@@ -713,6 +726,7 @@ export class ReactLoopAgent implements Agent {
     const contextWindow = preparedCall?.context?.contextWindow
     const systemPromptUpdate = preparedCall?.systemPromptUpdate
     const requestContext: RequestContext = {
+      ...this.history === undefined ? {} : { historyCacheTokens: this.history.budget, historyThroughSeq: session.seq + 1 },
       provider: config.provider,
       model: config.model,
       ...contextWindow === undefined ? {} : { contextWindow },
@@ -720,6 +734,8 @@ export class ReactLoopAgent implements Agent {
     }
     const previousContext = session.requestContext()
     if (previousContext?.provider !== requestContext.provider
+      || previousContext.historyCacheTokens !== requestContext.historyCacheTokens
+      || previousContext.historyThroughSeq !== requestContext.historyThroughSeq
       || previousContext.model !== requestContext.model
       || previousContext.contextWindow !== requestContext.contextWindow
       || previousContext.systemPromptUpdate !== requestContext.systemPromptUpdate) {
@@ -729,7 +745,8 @@ export class ReactLoopAgent implements Agent {
 
     // canonicalHeader is shallow; append logs a detached snapshot, not these local values.
     deepFreeze(header)
-    const boundaryMessages = session.deriveMessages()
+    if (this.history) this.history.step = toolStep
+    const boundaryMessages = this.history ? (await this.history.prepare()).messages() : session.deriveMessages()
     for (const message of boundaryMessages) {
       if (this.frozenMessages.has(message)) continue
       deepFreeze(message)

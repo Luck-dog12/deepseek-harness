@@ -254,6 +254,10 @@ export interface EpochHeader {
 
 /** Registration-bound metadata for one resolved model route. */
 export interface RequestContext {
+  /** Whole-turn event cache budget. Absence preserves full surface replay for older requests. */
+  historyCacheTokens?: number
+  /** One-based inclusive watermark of the indexed request, excluding later queued inputs and seed markers. */
+  historyThroughSeq?: number
   /** Registered provider route the metadata belongs to. */
   provider: string
   /** Provider-owned model id the metadata belongs to. */

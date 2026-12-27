@@ -228,6 +228,8 @@ declare module './types.ts' {
     readonly options: AgentOptions
     /** The live session this agent drives; its log is the durable source of truth. */
     readonly session: Session
+    /** A bounded history driver selects the request history itself, independently of full surface size. */
+    readonly historyCacheTokens?: number
     /** Agent-owned access to durable model selection for future steps. */
     readonly model: Model
     /** Agent-owned access to durable pending work. */

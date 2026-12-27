@@ -3540,6 +3540,19 @@ describe('automatic listener and loader composition', () => {
     expect(compact.calls).toHaveLength(1)
   })
 
+  it('does not compact cold indexed history on pressure but still recovers from an actual overflow', async () => {
+    const ctx = createContext()
+    const compact = new TestCompactionEngine(ctx, {
+      headroomTokens: 0, maxTokens: 8192, thresholdRatio: 0.5, quoteTokens: 180,
+    })
+    const session = await conversation(ctx, 4)
+    const owner = { ...agent(session, MODEL), historyCacheTokens: 0 }
+    await preStep(ctx, owner)
+    expect(compact.calls).toHaveLength(0)
+    expect(await recover(ctx, owner, overflow())).toBe(true)
+    expect(compact.calls).toHaveLength(1)
+  })
+
   it('skips pre-step pressure when the step signal is already aborted', async () => {
     const ctx = createContext()
     const compact = new TestCompactionEngine(ctx, {

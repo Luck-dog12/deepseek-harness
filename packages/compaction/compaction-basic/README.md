@@ -9,6 +9,8 @@ English | [中文](README.zh.md)
 
 ## Summary
 
+When the agent selects history with `historyCacheTokens`, cold turns stay in the log. The pre-step check skips full-surface pressure estimates, including during a model switch. Manual compaction and recovery after a real context overflow remain available.
+
 This package keeps long agent conversations working near the model's context limit. As token pressure builds, it replaces the history the model has already answered with one checkpoint: a summary followed by the newest messages and tool calls, recorded as text. Optionally, the newest messages follow the checkpoint instead. After a context-overflow error, it condenses and retries. You can also request condensation with `/compact` and optionally trim oversized tool outputs first. Condensation uses one extra model request and retains only its summary text. It cannot reduce the system prompt, tools, session prefix, or input that no response has answered yet.
 
 ## Table of Contents

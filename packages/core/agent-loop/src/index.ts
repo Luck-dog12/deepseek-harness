@@ -144,9 +144,12 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export { DEFAULT_MAX_PARALLEL_TOOL_CALLS }
+export { deriveRequestMessages } from './session-directory.ts'
 
 /** Agent-loop plugin configuration. */
 export interface Config {
+  /** Enable indexed event history with this estimated token budget, including zero for on-demand reads. */
+  historyCacheTokens?: number
   /**
    * Maximum parallel-safe calls in flight per agent step. `1` is serial;
    * omission defaults to {@link DEFAULT_MAX_PARALLEL_TOOL_CALLS}.
@@ -160,6 +163,7 @@ export interface Config {
 }
 
 const profileConfig = z.object({
+  historyCacheTokens: z.number().step(1).min(0).max(1_000_000),
   maxParallelToolCalls: z.number().step(1).min(1).default(DEFAULT_MAX_PARALLEL_TOOL_CALLS).volatile(),
   agents: z.any<unknown>().description('Deprecated and ignored. Create and resume Agents through ctx.agents.'),
 })
@@ -169,7 +173,7 @@ export class AgentLoop extends Service {
   static inject = ['agents', 'sessions', 'llm', 'tools', 'systemPrompt', 'sessionProjections', 'sessionData']
 
   /** Runtime schema for the parallel-call budget and the deprecated startup configuration. */
-  static Config: z<{ maxParallelToolCalls?: number; agents?: unknown }, Config> = profileConfig
+  static Config: z<{ maxParallelToolCalls?: number; historyCacheTokens?: number; agents?: unknown }, Config> = profileConfig
 
   /** Validated configuration owned by the agent-loop service. */
   readonly config: Config
@@ -187,13 +191,13 @@ export class AgentLoop extends Service {
   private inboxProjectionHandle!: ProjectionHandle<InboxProjectionState>
 
   constructor(ctx: Context, config: Config)
-  constructor(ctx: Context, { agents, maxParallelToolCalls }: ReturnType<typeof profileConfig>) {
+  constructor(ctx: Context, { agents, maxParallelToolCalls, historyCacheTokens }: ReturnType<typeof profileConfig>) {
     super(ctx, 'agentLoop')
 
     if (agents && (!Array.isArray(agents) || agents.length > 0)) {
       ctx.logger.warn('agent-loop.agents is deprecated and ignored. Create and resume Agents through ctx.agents.')
     }
-    this.config = { maxParallelToolCalls }
+    this.config = { maxParallelToolCalls, ...historyCacheTokens === undefined ? {} : { historyCacheTokens } }
     this.ownership = new FactoryOwnership(ctx.fiber)
     this.runtime = { ctx }
   }

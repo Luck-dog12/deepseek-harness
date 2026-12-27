@@ -77,7 +77,9 @@ describe('dsh-sdk-minimal bundle', () => {
       includeRuntimeContext: false,
       personaPrefix: { __jsExpr: "process.env.DSH_SYSTEM_PROMPT ?? 'You are a helpful software engineer assistant.'" },
     })
-    expect(rows.find(row => row.id === 'agent-loop')?.config).toBeUndefined()
+    expect(rows.find(row => row.id === 'agent-loop')?.config).toEqual({
+      historyCacheTokens: { __jsExpr: 'Number(process.env.AGENT_HISTORY_CACHE_TOKENS ?? 8192)' },
+    })
     expect(rows.find(row => row.id === 'tool-fs')?.config).toEqual({ read: false, readImage: true, write: false, edit: false })
     expect(rows.find(row => row.id === 'compaction-basic')?.config).toBeUndefined()
     expect(rows.find(row => row.id === 'terminal-bash')).toMatchObject({

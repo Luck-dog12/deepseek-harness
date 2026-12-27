@@ -27,6 +27,8 @@ kind: "package-reference"
 
 在任何应运行 agent 的组合中挂载 `dsh-agent-loop`。它注册 `ctx.agents` 背后的创建工厂；[`dsh-base`](../../bundle/base/README.zh.md) 与 [`dsh-sdk-minimal`](../../bundle/sdk-minimal/README.zh.md) 都将它作为显式配置行挂载。循环还需要 `ctx.sessionData` 提供方；两个 bundle 都为此挂载 `dsh-session-data-persisted`。
 
+两个标准组合将 `historyCacheTokens` 设为 `Number(process.env.AGENT_HISTORY_CACHE_TOKENS ?? 8192)`。取值为 0 到 1,000,000 的整数。设为 0 时只保留按需查阅。自定义组合若省略该字段，仍使用原有完整表层，也不注册三个历史工具。
+
 `maxParallelToolCalls` 是 volatile 正整数 Config 字段，默认值为 `10`；`1` 表示串行执行。循环在每个批次调用 `execute()` 时传入当前值，其优先级高于根注册表自身的上限。实时修改从下一个批次生效。生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-agent-loop) 列出所有接受的字段。
 
 循环会忽略旧版 `agents` 设置。省略该字段、传入空数组或传入假值（如 `null`、`false`、`0` 或 `""`）时，循环会静默启动。其他值会在每次加载插件时产生一条警告。请通过 `ctx.agents` 创建和恢复 Agent。
@@ -101,7 +103,7 @@ loop 在发布工厂前等待必需的注册完成。它对模型选择和 inbox
 
 ### 轮次与步骤流程
 
-驱动器在其整个生命周期内拥有一个 agent，并在 `ctx.agents.withInitiator(agent, ...)` 内运行。`AgentLoop` 在服务生命周期内注册标准 `inbox` 投影，因此冷读取在没有 Agent 和所有 Agent 卸载后都可用。它还拥有 `modelSelection`，并为每个 Agent 构建 `AgentModel`，实现公开的 [Model API](../agent/README.zh.md#model-selection)。其包内部 `ReactLoopInbox` 使用该共享投影执行结构化命令与仅供 loop 使用的领取操作。在轮次边界，它先打开持久轮次，再原子领取待处理的 next-step 输入与一条排队提示词；在步骤之间则只领取 next-step 输入。驱动器把所选根注册表的条目捕获为该步骤的 `ToolStep`，以该 `ToolStep` 组装提示词，并运行 `agent/pre-step`；fallback 在监听器执行后投影运行时上下文。被拒绝的决定或空的首批输入不打开步骤。接纳后的首次尝试先记录 `step/start`，再运行 `agent/request` waterfall 与 `prepareCall()`；这两个异步阶段都看不到待提交的系统提示词与已接纳用户消息进入历史，在任一阶段取消都不会提交这两者。每次尝试都会刷新已注册运行时事实，并保留该步骤的 `ToolStep` 与模型选择。首次尝试追加组装的 `systemUpdates()` 返回的写入，并提交已接纳的 `user/message` 批次，并原位替换循环自有上下文候选。循环恢复被移除的运行时上下文、按需记录 header 与 context，再派生并冻结请求，通过该绑定的已准备调用发起流式请求。重试复用已提交历史，不再次捕获工具，也不重复组装、`agent/pre-step` 或用户消息准入。已记录压缩摘要之后的下一次尝试（包括重试）追加 `systemUpdates()` 根据同一批已捕获段返回的重建写入。组装之后的来源变化留到下一次组装处理。请求由 `header.config`、`deriveMessages()` 与 `header.tools` 构成，不携带 `system` 字段。每次模型尝试会发出一个进程本地 `start`，仅在匹配的持久 assistant-frame 结算之后发出各个 `chunk`，并恰好发出一个终态 `end`；最终组装或消息追加失败时以 `aborted` 结算，`committed` 则出现在持久 `assistant/message` 之后。每次成功的模型调用都恰好追加一个 message 锚点，被取消的流则追加带 `interrupted: true` 的锚点并携带已交付前缀，使下一次请求包含用户看到的内容。在步骤内，独占调用形成屏障，并行安全调用使用有界滚动池；策略、持久结果与结果上下文保持模型顺序。
+驱动器在其整个生命周期内拥有一个 agent，并在 `ctx.agents.withInitiator(agent, ...)` 内运行。`AgentLoop` 在服务生命周期内注册标准 `inbox` 投影，因此冷读取在没有 Agent 和所有 Agent 卸载后都可用。它还拥有 `modelSelection`，并为每个 Agent 构建 `AgentModel`，实现公开的 [Model API](../agent/README.zh.md#model-selection)。其包内部 `ReactLoopInbox` 使用该共享投影执行结构化命令与仅供 loop 使用的领取操作。在轮次边界，它先打开持久轮次，再原子领取待处理的 next-step 输入与一条排队提示词；在步骤之间则只领取 next-step 输入。驱动器把所选根注册表的条目捕获为该步骤的 `ToolStep`，以该 `ToolStep` 组装提示词，并运行 `agent/pre-step`；fallback 在监听器执行后投影运行时上下文。被拒绝的决定或空的首批输入不打开步骤。接纳后的首次尝试先记录 `step/start`，再运行 `agent/request` waterfall 与 `prepareCall()`；这两个异步阶段都看不到待提交的系统提示词与已接纳用户消息进入历史，在任一阶段取消都不会提交这两者。每次尝试都会刷新已注册运行时事实，并保留该步骤的 `ToolStep` 与模型选择。首次尝试追加组装的 `systemUpdates()` 返回的写入，并提交已接纳的 `user/message` 批次，并原位替换循环自有上下文候选。循环恢复被移除的运行时上下文、按需记录 header 与 context，再派生并冻结请求，通过该绑定的已准备调用发起流式请求。重试复用已提交历史，不再次捕获工具，也不重复组装、`agent/pre-step` 或用户消息准入。已记录压缩摘要之后的下一次尝试（包括重试）追加 `systemUpdates()` 根据同一批已捕获段返回的重建写入。组装之后的来源变化留到下一次组装处理。请求由 `header.config`、按已记录历史策略选择的消息与 `header.tools` 构成，不携带 `system` 字段。每次模型尝试会发出一个进程本地 `start`，仅在匹配的持久 assistant-frame 结算之后发出各个 `chunk`，并恰好发出一个终态 `end`；最终组装或消息追加失败时以 `aborted` 结算，`committed` 则出现在持久 `assistant/message` 之后。每次成功的模型调用都恰好追加一个 message 锚点，被取消的流则追加带 `interrupted: true` 的锚点并携带已交付前缀，供会话记录读取方查看。在步骤内，独占调用形成屏障，并行安全调用使用有界滚动池；策略、持久结果与结果上下文保持模型顺序。
 
 系统提示词组装由系统服务负责。它捕获来源文本和生命周期；组装的 `systemUpdates()` 在调用时将其与该 Session 的已提交准入比较。循环在首次尝试中、在新接纳用户消息之前追加返回的写入。首次提交即使没有指令也包含系统头节点；空头节点保留在日志中，但不进入派生模型消息。提交前的拒绝或取消不会写入头节点。压缩后的下一次已接纳模型尝试先清空保留的系统增量，再以其组装的完整提示词替换初始系统节点。这些普通 `system/message` 替换属于该开放步骤。头节点重置完成待处理的重建；此前的拒绝或取消会使重建在重启后仍保持待处理。因此，空闲压缩会保持保留的系统显示，直到另一次模型尝试发生。[system-prompt 包](../system-prompt/README.zh.md) 拥有贡献与准入语义。
 
@@ -171,19 +173,26 @@ loop 在发布工厂前等待必需的注册完成。它对模型选择和 inbox
 
 运行时提醒（包括旧记录刷新）追加在现有消息之后，保留该前缀。结构化贡献避免未变化的快照仅因文案而刷新；压缩本身会改变被替换的前缀。
 
+<a id="retained-message-history"></a>
 ### 保留的消息历史
 
 #### 模型看到什么
 
-已接纳的 user 消息、assistant 消息、工具调用与结果、注入上下文与 steering（中途引导）都会记录，并在后续步骤中发送。原始流分片、生命周期边界与其他仅写入日志的事件会被排除。
+启用索引后，驱动器为每个会话增量维护父目录、事件查询表和关键词索引。每次请求携带系统及宿主指令、最新运行时上下文、已闭合轮次的缓存、近期标记编号和当前轮的原生工具调用与结果。动态目录放在缓存之后，`through_seq` 推进时工具定义保持稳定。恢复会话或替换表层内容时，驱动器从日志重建索引。
+
+用 `list_session_events` 按轮或事件号列举，用 `search_session_events` 按空格分隔的关键词查找，再用 `read_session_events` 一次读取至多八个完整编号。例如，`1:5:5-tooluse` 返回安全的调用元数据，`1:6:6-toolresult` 可返回成功工具的结果正文。对外事件号为日志位置加一，轮号零表示轮外事件。列表翻页时沿用 `through_seq`，续读正文用 `next_offset`，续读整轮用 `next_cursor`。
+
+只有 `text` 和 `metadata` 记录带有 `ref`。隐藏记录保留原有位置，供列表分页使用。正在进行的轮次直接使用当前消息。若旧消息已被摘要覆盖，按轮号或事件号查询，使用当前可见的 `summary_ref`。一次读取只要包含一条不可读记录，整批就会失败。
+
+缓存和读取工具共用可见性校验，排除推理块、原始调用参数、嵌套查询结果、故障轮次和结果待核验的轮次。一个检查点可覆盖多轮，摘要只出现一次，旧编号无法取回已替换正文。要还原一次请求，在截至该请求的日志前缀上调用 `await deriveRequestMessages(session)`。其他读取方仍可用 `session.deriveMessages()` 取得原生表层投影。
 
 #### Token 影响
 
-输入会随每条表层消息增长，直到压缩替换遮蔽较旧节点；包含多个步骤的工具轮次会在每个步骤重新发送累积的历史。
+预算只计算历史提示和各轮序列化文本，每项按每三个 UTF-8 字节估算一个 token，向上取整。最早的整轮先移出缓存。最新一轮单独超限时清空缓存，该轮仍可检索。按需查阅不会改变淘汰顺序。当前任务、指令、目录、恢复提醒及工具定义另计。
 
 #### KV Cache 影响
 
-普通历史增长仅追加，并保留可复用条目。表层替换或压缩会从第一个被遮蔽的历史 token 起使复用失效。
+目录更新、缓存淘汰或表层替换都可能缩短可复用的请求前缀。本地预算不衡量模型服务端的缓存命中情况。
 
 ### 取消后未分发的调用
 

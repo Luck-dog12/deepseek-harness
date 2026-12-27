@@ -194,6 +194,9 @@ export class BasicCompactionEngine extends CompactionEngine {
       next,
     ): Promise<PreStepDecision> => {
       if (signal.aborted) return next()
+      // The durable surface includes cold turns that an indexed driver never sends.
+      // Keep explicit compaction and actual overflow recovery, including on route changes.
+      if (agent.historyCacheTokens !== undefined) return next()
       const switched = switchedHeader(agent.session.requestHeader(), modelSelection)
       if (switched !== undefined) {
         // The step's route is fixed here, and the claimed input is still

@@ -27,7 +27,9 @@ describe('dsh-base bundle', () => {
       patch => patch.insert ?? [],
     )
     expect(rows.length).toBeGreaterThan(50)
-    expect(rows.some(row => row.id === 'agent-loop')).toBe(true)
+    const history = rows.find(row => row.id === 'agent-loop')?.config?.['historyCacheTokens'] as { __jsExpr: string }
+    expect(evaluate({ process: { env: {} } }, history.__jsExpr)).toBe(8192)
+    expect(evaluate({ process: { env: { AGENT_HISTORY_CACHE_TOKENS: '0' } } }, history.__jsExpr)).toBe(0)
     expect(rows.filter(row => row.name?.startsWith('@deepseek-ai/dsh-tool-registry-'))
       .map(({ id, name, disabled = false }) => [id, name, disabled])).toEqual([
       ['tool-registry-native', '@deepseek-ai/dsh-tool-registry-native', false],
