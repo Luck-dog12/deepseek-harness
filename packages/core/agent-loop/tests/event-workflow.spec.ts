@@ -277,12 +277,13 @@ it('revokes shadowed text and routes the old turn to its summary even with no au
     toolCallResponse('old-page', 'list_session_events', { seq, through_seq: through }),
     toolCallResponse('redirect', 'list_session_events', { seq }),
     request => toolCallResponse('follow', 'read_session_events', { refs: [JSON.parse(result(request)).summary_ref] }),
+    toolCallResponse('original', 'read_session_events', { user_turns: [1] }),
     textResponse('done'),
   ])
   ctx.llm.registerAdapter(['after'], after)
   agent.model.select({ provider: 'after', model: 'mock' })
   await ask(agent, 'after')
-  expect(after.requests).toHaveLength(7)
+  expect(after.requests).toHaveLength(8)
   expect(ref(after.requests[0]!, 'summary')).toMatch(/^0:/)
   expect(after.requests[1]!.messages.at(-1)).toMatchObject({ role: 'tool', isError: true })
   const hint = JSON.stringify(after.requests[1]!.messages.at(-1))
@@ -301,6 +302,10 @@ it('revokes shadowed text and routes the old turn to its summary even with no au
   }
   expect(JSON.parse(result(after.requests[5]!)).summary_ref).toBe(ref(after.requests[0]!, 'summary'))
   expect(JSON.parse(result(after.requests[6]!)).blocks[0].content).toBe('APPROVED_SUMMARY')
+  const replaced = after.requests[7]!.messages.at(-1)
+  expect(replaced).toMatchObject({ role: 'tool', isError: true })
+  expect(JSON.stringify(replaced)).toContain(ref(after.requests[0]!, 'summary'))
+  expect(JSON.stringify(replaced)).not.toMatch(/WITHDRAWN|APPROVED_SUMMARY/)
 })
 
 it('distinguishes a hidden host message from the readable user message in the same closed turn', async () => {
@@ -427,4 +432,74 @@ it('retains large fallback candidates across keyword segment boundaries', () => 
   for (let i = 1; i <= 257; i++) index.add(i, i === 1 || i === 257 ? '甲乙 Foo' : 'unrelated')
   index.add(258, 'x'.repeat(70_000) + '甲乙 FOO')
   expect([...index.candidates(['甲乙', 'foo'])]).toEqual([258, 257, 1])
+})
+
+it('rejects a mismatched batch without partial text and supports a separate lookup by user turn', async () => {
+  const adapter = new MockAdapter([
+    textResponse('one'), textResponse('two'),
+    request => {
+      const first = ref(adapter.requests[1]!, 'user')
+      const wrong = ref(request, 'assistant').replace('-assistant', '-user')
+      return toolCallResponse('mismatch', 'read_session_events', { refs: [first, wrong], max_chars: 2048 })
+    },
+    toolCallResponse('retry', 'read_session_events', { user_turns: [1, 2], max_chars: 2048 }),
+    toolCallResponse('reverse', 'read_session_events', { user_turns: [2, 1], max_chars: 1 }),
+    toolCallResponse('continue', 'read_session_events', { user_turns: [2], offset: 1 }),
+    textResponse('done'),
+  ])
+  const ctx = await boot(adapter, 0)
+  const agent = await ctx.agentLoop.create(id('user-turns'), options)
+  agent.inject(createUserMessage({
+    source: { kind: 'test-policy', form: 'instructions' },
+    content: [{ type: 'text', text: 'HOST_ONLY' }],
+  }))
+  await ask(agent, 'FIRST_CODE')
+  await ask(agent, '🍐SECOND_CODE')
+  await ask(agent, 'read both')
+  const error = adapter.requests[3]!.messages.at(-1)
+  expect(error).toMatchObject({ role: 'tool', isError: true })
+  const message = error?.content[0]
+  if (message?.type !== 'text') throw new Error('Missing mismatch guidance')
+  expect(message.text).toContain('refs[1]')
+  expect(message.text).toContain('{"user_turns":[1,2]}')
+  expect(message.text).not.toMatch(/FIRST_CODE|SECOND_CODE|HOST_ONLY/)
+  expect(JSON.parse(result(adapter.requests[4]!)).blocks).toMatchObject([
+    { turn: 1, content: 'FIRST_CODE', ref: ref(adapter.requests[1]!, 'user') },
+    { turn: 2, content: '🍐SECOND_CODE', ref: ref(adapter.requests[2]!, 'user') },
+  ])
+  expect(JSON.parse(result(adapter.requests[5]!)).blocks).toMatchObject([
+    { turn: 2, content: '🍐', next_offset: 1 }, { turn: 1, content: 'F', next_offset: 1 },
+  ])
+  expect(JSON.parse(result(adapter.requests[6]!)).blocks[0]).toMatchObject({ content: 'SECOND_CODE', next_offset: null })
+})
+
+it('requires exact selection for multiple user messages and rejects open or invalid turn batches', async () => {
+  const invalid = [
+    { user_turns: [1, 2] }, { user_turns: [1, 3] }, { user_turns: [1, 99] },
+    { user_turns: [1, 1] }, { user_turns: [0] }, { user_turns: [] },
+    { user_turns: [1, 2, 3, 4, 5, 6, 7, 8, 9] }, { user_turns: [1, 2], offset: 1 },
+    { user_turns: [1], cursor: '1:0' }, { user_turns: [1], turn: 1 },
+    { user_turns: [1], seqs: [1] }, { user_turns: [1], refs: [] },
+    { refs: ['DO_NOT_ECHO'] }, { refs: ['1:99999:99999-user'] },
+  ]
+  const adapter = new MockAdapter([
+    textResponse('one'), textResponse('two'),
+    ...invalid.map((args, i) => toolCallResponse('bad-' + i, 'read_session_events', args)),
+    textResponse('done'),
+  ])
+  const ctx = await boot(adapter, 0)
+  const agent = await ctx.agentLoop.create(id('ambiguous'), options)
+  await ask(agent, 'FIRST_CODE')
+  agent.inject(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'OTHER_CODE' }] }))
+  await ask(agent, 'SECOND_CODE')
+  await ask(agent, 'OPEN_CODE')
+  const errors = adapter.requests.slice(3).map(request => request.messages.at(-1))
+  expect(errors).toHaveLength(invalid.length)
+  for (const error of errors) {
+    expect(error).toMatchObject({ role: 'tool', isError: true })
+    expect(JSON.stringify(error)).not.toMatch(/_CODE|DO_NOT_ECHO/)
+  }
+  expect(JSON.stringify(errors[0])).toContain('list_session_events')
+  expect(JSON.stringify(errors[1])).toMatch(/current|open/i)
+  expect(JSON.stringify(errors.at(-1))).toContain('refs[0]')
 })

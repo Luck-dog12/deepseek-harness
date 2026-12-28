@@ -148,6 +148,26 @@ export class SessionDirectory {
     return parent
   }
 
+  /** @param turn - public parent number.
+   * @returns the sequence of the only readable user text in a closed turn.
+   */
+  userMessageSeq(turn: number): number {
+    const parent = this.readableTurn(turn)
+    if (parent.summary !== undefined) throw this.unavailable(turn)
+    let selected: number | undefined
+    for (const seq of parent.order) {
+      const row = this.readable.get(seq)
+      if (row?.type !== 'user/message' || row.turn !== turn || row.access !== 'text') continue
+      if (selected !== undefined) {
+        throw new ToolArgsError(['Multiple readable user messages. Call list_session_events with '
+          + JSON.stringify({ turn }) + ' and copy the exact refs you need.'])
+      }
+      selected = seq
+    }
+    if (selected === undefined) throw this.unavailable(turn)
+    return selected
+  }
+
   /** @param through - inclusive list pagination watermark.
    * @returns parent count and open turn at that watermark.
    */

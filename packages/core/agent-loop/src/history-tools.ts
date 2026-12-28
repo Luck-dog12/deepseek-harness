@@ -95,6 +95,7 @@ function page(text: string, offset: number, size: number) {
 interface ReadArgs {
   turn?: number
   cursor?: string
+  user_turns?: readonly number[]
   refs?: readonly string[]
   seqs?: readonly number[]
   offset?: number
@@ -132,25 +133,54 @@ function readTurn(view: SessionDirectory, turn: number, args: ReadArgs, names: S
   }
 }
 
+function validUserTurns(turns: readonly number[]): boolean {
+  return turns.every(turn => Number.isSafeInteger(turn) && turn > 0) && new Set(turns).size === turns.length
+}
+
+function refRecovery(view: SessionDirectory, refs: readonly string[]): string {
+  const { turn_count, open_turn } = view.boundary(view.through)
+  const turns = refs.map(ref => {
+    const match = /^([1-9]\d{0,15}):([1-9]\d{0,15}):\2-user$/.exec(ref)
+    if (!match || Number(match[2]) > view.through) return 0
+    return Number(match[1])
+  })
+  if (validUserTurns(turns) && turns.every(turn => turn <= turn_count && turn !== open_turn)) {
+    return 'If you meant the user messages in those turns, call read_session_events with '
+      + JSON.stringify({ user_turns: turns }) + '.'
+  }
+  return 'Copy exact readable refs from list_session_events or search_session_events.'
+}
+
+function eventNumbers(view: SessionDirectory, args: ReadArgs): readonly number[] {
+  if (args.user_turns) {
+    requireArg(validUserTurns(args.user_turns), 'Use distinct positive integers in user_turns')
+    return args.user_turns.map(turn => view.userMessageSeq(turn))
+  }
+  if (!args.refs) return args.seqs ?? []
+  return args.refs.map((ref, index, refs) => {
+    const seq = Number(ref.split(':', 3)[1])
+    if (!Number.isSafeInteger(seq) || seq < 1 || seq > view.through || view.row(seq).ref !== ref) {
+      throw new ToolArgsError(['refs[' + index + '] Event reference mismatch. ' + refRecovery(view, refs)])
+    }
+    return seq
+  })
+}
+
 function read(view: SessionDirectory, args: ReadArgs, names: Set<string>) {
-  requireArg([args.turn, args.refs, args.seqs].filter(x => x !== undefined).length === 1, 'Choose one of turn, refs or seqs')
+  const selectors = [args.turn, args.user_turns, args.refs, args.seqs]
+  requireArg(selectors.filter(x => x !== undefined).length === 1, 'Choose one of turn, user_turns, refs or seqs')
   if (args.max_chars !== undefined) integer(args.max_chars, 1, 4096)
   if (args.turn !== undefined) {
     requireArg(args.offset === undefined, 'Use cursor for turn pagination')
     return readTurn(view, args.turn, args, names)
   }
   requireArg(args.cursor === undefined, 'A cursor requires turn')
-  const count = args.refs?.length ?? args.seqs?.length ?? 0
+  const count = args.user_turns?.length ?? args.refs?.length ?? args.seqs?.length ?? 0
   integer(count, 1, 8)
   const offset = args.offset ?? 0
   requireArg(!offset || count === 1, 'Use offset with one event')
-  const numbers = args.refs?.map(ref => {
-    const seq = Number(ref.split(':', 3)[1])
-    requireArg(view.row(seq).ref === ref, 'Event reference mismatch')
-    return seq
-  }) ?? args.seqs ?? []
   const size = Math.min(args.max_chars ?? 2048, Math.floor(8192 / count))
-  const blocks = numbers.map(seq => {
+  const blocks = eventNumbers(view, args).map(seq => {
     const row = view.read(seq)
     requireArg(row.access === 'text' || (args.refs !== undefined && offset === 0), 'Use the full ref for call metadata')
     const { content, next_offset } = page(row.content, offset, size)
@@ -205,9 +235,11 @@ export function registerHistoryTools(ctx: Context, history: SessionHistory): voi
   }))
   ctx.tools.register(defineTool({
     name: 'read_session_events', host: 'independent', isConcurrencySafe: () => true,
-    description: 'Read missing history. Copy up to 8 exact readable refs from the directory, list or search. Never guess refs or request hidden entries. '
-      + 'Alternatively use a closed turn or text seqs. One unavailable entry rejects the batch. Continue one text with next_offset or a turn with next_cursor.',
+    description: 'Read missing history. For user messages in known turns, prefer user_turns. Otherwise use one closed turn, up to 8 text seqs or up to 8 refs. '
+      + 'Copy exact readable refs from the directory, list or search. Never guess refs or request hidden entries. '
+      + 'One unavailable entry rejects the batch. Continue one text with next_offset or a turn with next_cursor.',
     parameters: {
+      user_turns: { type: 'array', items: { type: 'integer' }, description: '1–8 distinct positive turn numbers, each closed with one readable user message.' },
       refs: { type: 'array', items: { type: 'string' } }, seqs: { type: 'array', items: { type: 'integer' } },
       turn: { type: 'integer' }, cursor: { type: 'string' }, offset: { type: 'integer' },
       max_chars: { type: 'integer', description: '1–4096 per block' },
