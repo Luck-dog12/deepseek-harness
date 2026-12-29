@@ -14,6 +14,7 @@ function integer(value: number, min: number, max: number): number {
 
 interface ListArgs {
   turn?: number
+  turns?: readonly number[]
   seq?: number
   start_seq?: number
   through_seq?: number
@@ -33,20 +34,32 @@ function entry(row: HistoryRow, names: Set<string>, openTurn: number | null = nu
 function list(view: SessionDirectory, args: ListArgs, names: Set<string>) {
   requireArg(args.seq === undefined || (args.turn === undefined && args.start_seq === undefined), 'Use seq alone')
   const through = integer(args.through_seq ?? view.through, 0, view.through)
+  const boundary = view.boundary(through)
+  if (args.turns !== undefined) {
+    requireArg([args.turn, args.seq, args.limit, args.start_seq].every(x => x === undefined), 'Use turns alone or with through_seq')
+    checkTurns(args.turns)
+    return {
+      through_seq: through, ...boundary, events: [], next_start_seq: null, summary_ref: null,
+      turn_access: args.turns.map(turn => view.turnAccess(turn, through)),
+    }
+  }
   const limit = integer(args.limit ?? 24, 1, 32)
   const parent = args.turn === undefined ? undefined : view.route(args.turn)
   const start = args.seq ?? args.start_seq ?? parent?.start ?? 1
   const end = Math.min(through, parent?.end ?? through)
   if (end || parent || args.seq !== undefined || args.start_seq !== undefined) integer(start, parent?.start ?? 1, end)
   const stop = Math.min(end + 1, start + (args.seq === undefined ? limit : 1))
-  const boundary = view.boundary(through)
   const events = []
+  const turns = new Set<number>()
   for (let seq = start; seq < stop; seq++) {
-    events.push(entry(view.row(seq), names, boundary.open_turn))
+    const row = view.row(seq)
+    if (row.turn !== null) turns.add(row.turn)
+    events.push(entry(row, names, boundary.open_turn))
   }
   const turn = args.seq === undefined ? args.turn : events[0]?.turn
   return {
     through_seq: through, ...boundary, events,
+    turn_access: Array.from(turns, n => view.turnAccess(n, through)),
     next_start_seq: args.seq === undefined && stop <= end ? stop : null,
     summary_ref: view.summaryRef(turn ?? null, through),
   }
@@ -133,37 +146,48 @@ function readTurn(view: SessionDirectory, turn: number, args: ReadArgs, names: S
   }
 }
 
-function validUserTurns(turns: readonly number[]): boolean {
-  return turns.every(turn => Number.isSafeInteger(turn) && turn > 0) && new Set(turns).size === turns.length
+function checkTurns(turns: readonly number[]): void {
+  integer(turns.length, 1, 8)
+  requireArg(turns.every(turn => Number.isSafeInteger(turn) && turn > 0) && new Set(turns).size === turns.length,
+    'Use distinct positive turn numbers')
 }
 
-function refRecovery(view: SessionDirectory, refs: readonly string[]): string {
-  const { turn_count, open_turn } = view.boundary(view.through)
-  const turns = refs.map(ref => {
-    const match = /^([1-9]\d{0,15}):([1-9]\d{0,15}):\2-user$/.exec(ref)
-    if (!match || Number(match[2]) > view.through) return 0
-    return Number(match[1])
-  })
-  if (validUserTurns(turns) && turns.every(turn => turn <= turn_count && turn !== open_turn)) {
-    return 'If you meant the user messages in those turns, call read_session_events with '
-      + JSON.stringify({ user_turns: turns }) + '.'
-  }
-  return 'Copy exact readable refs from list_session_events or search_session_events.'
+// A mismatch can describe the requested turn, never the actual target of a forged ref.
+function mismatch(view: SessionDirectory, ref: string) {
+  const match = /^([1-9]\d{0,15}):([1-9]\d{0,15}):\2-([a-z]+)$/.exec(ref)
+  const requested = Number(match?.[1])
+  const turn = Number.isSafeInteger(requested) ? requested : null
+  const hint = turn !== null && match?.[3] === 'user' && view.userTurn(turn).reason === 'readable'
+    ? 'For the user message, call read_session_events with ' + JSON.stringify({ user_turns: [turn] }) + '.'
+    : 'Copy exact readable refs from list_session_events or search_session_events.'
+  return { turn, reason: 'reference_mismatch', hint } as const
 }
 
-function eventNumbers(view: SessionDirectory, args: ReadArgs): readonly number[] {
-  if (args.user_turns) {
-    requireArg(validUserTurns(args.user_turns), 'Use distinct positive integers in user_turns')
-    return args.user_turns.map(turn => view.userMessageSeq(turn))
-  }
-  if (!args.refs) return args.seqs ?? []
-  return args.refs.map((ref, index, refs) => {
-    const seq = Number(ref.split(':', 3)[1])
-    if (!Number.isSafeInteger(seq) || seq < 1 || seq > view.through || view.row(seq).ref !== ref) {
-      throw new ToolArgsError(['refs[' + index + '] Event reference mismatch. ' + refRecovery(view, refs)])
+function selectEvent(view: SessionDirectory, args: ReadArgs, index: number, batch: boolean) {
+  const turn = args.user_turns?.[index]
+  if (turn !== undefined) return view.userTurn(turn)
+  const ref = args.refs?.[index]
+  const seq = ref === undefined ? Number(args.seqs?.[index]) : Number(ref.split(':', 3)[1])
+  const known = Number.isSafeInteger(seq) && seq >= 1 && seq <= view.through
+  if (ref !== undefined && (!known || view.row(seq).ref !== ref)) {
+    const error = mismatch(view, ref)
+    if (!batch) {
+      const location = error.turn === null ? '' : ' for turn ' + error.turn
+      throw new ToolArgsError(['refs[0] Event reference mismatch' + location + '. ' + error.hint])
     }
-    return seq
-  })
+    return error
+  }
+  if (batch) {
+    if (!known) return { turn: null, reason: 'unknown_event' } as const
+    const row = view.row(seq)
+    if (row.access === 'hidden') {
+      const status = row.turn === null ? undefined : view.turnAccess(row.turn)
+      const reason = status && status.access !== 'readable' ? status.user_access : 'hidden'
+      return { turn: row.turn, reason, summary_ref: status?.access === 'summary' ? status.summary_ref : undefined }
+    }
+    if (row.access === 'metadata' && !ref) return { turn: row.turn, reason: 'requires_ref' } as const
+  }
+  return { seq } as const
 }
 
 function read(view: SessionDirectory, args: ReadArgs, names: Set<string>) {
@@ -177,16 +201,26 @@ function read(view: SessionDirectory, args: ReadArgs, names: Set<string>) {
   requireArg(args.cursor === undefined, 'A cursor requires turn')
   const count = args.user_turns?.length ?? args.refs?.length ?? args.seqs?.length ?? 0
   integer(count, 1, 8)
+  if (args.user_turns) checkTurns(args.user_turns)
+  if (args.seqs) requireArg(args.seqs.every(seq => Number.isSafeInteger(seq) && seq > 0), 'Use positive event numbers')
   const offset = args.offset ?? 0
+  integer(offset, 0, Number.MAX_SAFE_INTEGER)
   requireArg(!offset || count === 1, 'Use offset with one event')
   const size = Math.min(args.max_chars ?? 2048, Math.floor(8192 / count))
-  const blocks = eventNumbers(view, args).map(seq => {
-    const row = view.read(seq)
+  const blocks = []
+  const skipped = []
+  for (let index = 0; index < count; index++) {
+    const selected = selectEvent(view, args, index, count > 1)
+    if (!('seq' in selected)) {
+      skipped.push({ index, ...selected })
+      continue
+    }
+    const row = view.read(selected.seq)
     requireArg(row.access === 'text' || (args.refs !== undefined && offset === 0), 'Use the full ref for call metadata')
     const { content, next_offset } = page(row.content, offset, size)
-    return { ...entry(row, names), content, offset, next_offset }
-  })
-  return { through_seq: view.through, blocks }
+    blocks.push({ ...entry(row, names), content, offset, next_offset })
+  }
+  return { through_seq: view.through, blocks, skipped }
 }
 
 const output = {
@@ -212,9 +246,11 @@ export function registerHistoryTools(ctx: Context, history: SessionHistory): voi
   }
   ctx.tools.register(defineTool({
     name: 'list_session_events', host: 'independent', isConcurrencySafe: () => true,
-    description: 'List events by turn or one seq. Only text and metadata entries have readable refs. Skip hidden entries. '
+    description: 'List events by turn or one seq. Only if access is unclear, pass turns to check it. In turn_access, access describes the whole turn '
+      + 'and user_access tells whether user_turns can read one user message. Skip hidden entries. '
       + 'Use current messages for the open turn and summary_ref for replaced history. Page with next_start_seq and the same through_seq.',
     parameters: {
+      turns: { type: 'array', items: { type: 'integer' }, description: 'Check 1–8 distinct turns without reading any events.' },
       turn: { type: 'integer' }, seq: { type: 'integer' }, start_seq: { type: 'integer' },
       through_seq: { type: 'integer' }, limit: { type: 'integer', description: '1–32, default 24' },
     },
@@ -237,7 +273,8 @@ export function registerHistoryTools(ctx: Context, history: SessionHistory): voi
     name: 'read_session_events', host: 'independent', isConcurrencySafe: () => true,
     description: 'Read missing history. For user messages in known turns, prefer user_turns. Otherwise use one closed turn, up to 8 text seqs or up to 8 refs. '
       + 'Copy exact readable refs from the directory, list or search. Never guess refs or request hidden entries. '
-      + 'One unavailable entry rejects the batch. Continue one text with next_offset or a turn with next_cursor.',
+      + 'Use blocks and check skipped for turns and reasons. Do not retry unchanged. Use current messages for open, '
+      + 'summary_ref for summarized, or list the turn for multiple_users. Continue with next_offset or next_cursor.',
     parameters: {
       user_turns: { type: 'array', items: { type: 'integer' }, description: '1–8 distinct positive turn numbers, each closed with one readable user message.' },
       refs: { type: 'array', items: { type: 'string' } }, seqs: { type: 'array', items: { type: 'integer' } },

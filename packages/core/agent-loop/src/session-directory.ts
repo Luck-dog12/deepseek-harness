@@ -39,7 +39,15 @@ interface Parent {
   order: number[]
   summary?: number
   uncertain?: boolean
+  userSeq?: number | 'multiple'
 }
+
+type UserTurn =
+  | { turn: number; reason: 'readable'; seq: number }
+  | { turn: number; reason: 'summarized'; summary_ref: string }
+  | { turn: number; reason: 'open' | 'unknown_turn' | 'uncertain' | 'failed' | 'no_user_text' | 'multiple_users' | 'hidden' }
+
+interface SkippedRange { first: number; last: number; reason: Exclude<UserTurn['reason'], 'readable'> }
 
 function eligible(parent: Parent): boolean {
   return !parent.uncertain && ['completed', 'max-tokens', 'forked'].includes(parent.status)
@@ -82,6 +90,8 @@ export class SessionDirectory {
   private readonly readable = new Map<number, HistoryRow>()
   private readonly keywords = new HistoryKeywords()
   private readonly recent: number[] = []
+  private readonly skippedRanges: SkippedRange[] = []
+  private olderSkipped = false
   private readonly cache: CachedTurn[] = []
   private cacheCost = 0
   private readonly pinned: Message[] = []
@@ -114,7 +124,7 @@ export class SessionDirectory {
    */
   route(turn: number): Parent {
     const parent = this.parents.get(turn)
-    if (!parent) throw new ToolArgsError(['Unknown turn'])
+    if (!parent) throw new ToolArgsError(['Unknown turn ' + turn])
     return parent
   }
 
@@ -131,12 +141,18 @@ export class SessionDirectory {
   }
 
   private unavailable(turn: number | null): ToolArgsError {
-    if (turn === this.open?.turn) {
-      return new ToolArgsError(['The current turn is open. Use the messages already in context.'])
+    const prefix = turn === null ? '' : 'Turn ' + turn + '. '
+    const user = turn === null ? undefined : this.userTurn(turn)
+    if (user?.reason === 'open') {
+      return new ToolArgsError([prefix + 'The current turn is open. Use the messages already in context.'])
     }
-    const summary = this.summaryRef(turn)
-    if (summary) return new ToolArgsError(['This history is hidden. Read its summary_ref with ' + JSON.stringify({ refs: [summary] })])
-    return new ToolArgsError(['This history is hidden. Skip it and use search_session_events to find readable refs.'])
+    if (user?.reason === 'summarized') {
+      return new ToolArgsError([prefix + 'This history is hidden. Read its summary_ref with ' + JSON.stringify({ refs: [user.summary_ref] })])
+    }
+    let reason = 'This event is hidden.'
+    if (user?.reason === 'failed') reason = 'The turn did not finish successfully.'
+    if (user?.reason === 'uncertain') reason = 'A tool outcome is uncertain.'
+    return new ToolArgsError([prefix + reason + ' Skip it and use search_session_events to find readable refs.'])
   }
 
   /** @param turn - public parent number.
@@ -149,23 +165,36 @@ export class SessionDirectory {
   }
 
   /** @param turn - public parent number.
-   * @returns the sequence of the only readable user text in a closed turn.
+   * @param through - inclusive page watermark. An earlier page cannot restore revoked text.
+   * @returns the only readable user message or the reason it cannot be selected by turn.
    */
-  userMessageSeq(turn: number): number {
-    const parent = this.readableTurn(turn)
-    if (parent.summary !== undefined) throw this.unavailable(turn)
-    let selected: number | undefined
-    for (const seq of parent.order) {
-      const row = this.readable.get(seq)
-      if (row?.type !== 'user/message' || row.turn !== turn || row.access !== 'text') continue
-      if (selected !== undefined) {
-        throw new ToolArgsError(['Multiple readable user messages. Call list_session_events with '
-          + JSON.stringify({ turn }) + ' and copy the exact refs you need.'])
-      }
-      selected = seq
+  userTurn(turn: number, through = this.through): UserTurn {
+    const parent = this.parents.get(turn)
+    if (!parent || parent.start > through) return { turn, reason: 'unknown_turn' }
+    if (parent.status === 'open' || parent.end > through) return { turn, reason: 'open' }
+    if (parent.uncertain) return { turn, reason: 'uncertain' }
+    if (!eligible(parent)) return { turn, reason: 'failed' }
+    if (parent.summary !== undefined) {
+      const summary = this.summaryRef(turn, through)
+      if (!summary) return { turn, reason: 'hidden' }
+      return { turn, reason: 'summarized', summary_ref: summary }
     }
-    if (selected === undefined) throw this.unavailable(turn)
-    return selected
+    if (!parent.order.length) return { turn, reason: 'hidden' }
+    if (parent.userSeq === undefined) return { turn, reason: 'no_user_text' }
+    if (parent.userSeq === 'multiple') return { turn, reason: 'multiple_users' }
+    return { turn, reason: 'readable', seq: parent.userSeq }
+  }
+
+  /** @param turn - public parent number.
+   * @param through - inclusive page watermark.
+   * @returns separate visibility for whole-turn reads and user_turns, without event contents.
+   */
+  turnAccess(turn: number, through = this.through) {
+    const user = this.userTurn(turn, through)
+    const user_access = user.reason
+    if (user.reason === 'summarized') return { turn, access: 'summary', user_access, summary_ref: user.summary_ref } as const
+    const readable = user_access === 'readable' || user_access === 'multiple_users' || user_access === 'no_user_text'
+    return { turn, access: readable ? 'readable' : 'unavailable', user_access } as const
   }
 
   /** @param through - inclusive list pagination watermark.
@@ -275,7 +304,21 @@ export class SessionDirectory {
       } else this.admit(row, message)
     }
     this.projected = nodes.length
-    for (const parent of closed) this.seal(parent)
+    for (const parent of closed) {
+      this.seal(parent)
+      const { turn, reason } = this.userTurn(parent.turn)
+      if (reason === 'readable') continue
+      const range = this.skippedRanges.at(-1)
+      if (range && range.reason === reason && range.last + 1 === turn) {
+        range.last = turn
+      } else {
+        this.skippedRanges.push({ first: turn, last: turn, reason })
+        if (this.skippedRanges.length > 8) {
+          this.skippedRanges.shift()
+          this.olderSkipped = true
+        }
+      }
+    }
   }
 
   private admit(row: HistoryRow, message: Message): void {
@@ -350,6 +393,9 @@ export class SessionDirectory {
       else continue
       this.readable.set(seq, row)
       if (row.access === 'text') {
+        if (row.type === 'user/message' && row.turn === parent.turn) {
+          parent.userSeq = parent.userSeq === undefined ? seq : 'multiple'
+        }
         this.keywords.add(seq, row.content)
         seqs.push(seq)
         this.recent.push(seq)
@@ -383,10 +429,28 @@ export class SessionDirectory {
     while (this.cacheCost > limit) this.cacheCost -= this.cache.shift()?.cost ?? 0
   }
 
+  private skippedText(): string {
+    // The open turn can become readable on the next step. Never retain it in the closed ranges.
+    let text = this.open ? this.open.turn + '=open' : ''
+    let omitted = this.olderSkipped
+    for (const { first, last, reason } of this.skippedRanges.toReversed()) {
+      const turns = first === last ? String(first) : first + '-' + last
+      const next = (text ? ' ' : '') + turns + '=' + reason
+      if (text.length + next.length > 200) {
+        omitted = true
+        break
+      }
+      text += next
+    }
+    if (!text) return ''
+    return ' Exclude from user_turns: ' + text
+      + (omitted ? ' (older exclusions omitted, check with list_session_events).' : '. Read other known turns directly.')
+  }
+
   private directoryText(): string {
     const cost = this.cache.length ? this.cacheCost + tokens(notice) : 0
     let text = 'Session events through_seq=' + this.through + ', turns=' + this.parents.size +
-      ', history ~' + cost + ' tokens. Recent readable refs (newest first):'
+      ', history ~' + cost + ' tokens.' + this.skippedText() + ' Recent readable refs (newest first):'
     for (const seq of this.recent.toReversed()) {
       const row = this.read(seq)
       const call = row.details['call_seq']

@@ -140,7 +140,7 @@ it('supports cold read, Unicode offsets, keyword intersections and a fixed list 
   expect(adapter.requests.at(-1)!.messages.filter(m => m.role === 'tool')).toHaveLength(5)
 })
 
-it('withholds open refs, rejects mixed reads and publishes the same user event after the turn closes', async () => {
+it('skips open events in batches and publishes them only after the turn closes', async () => {
   let seq = 0
   let through = 0
   const adapter = new MockAdapter([
@@ -154,6 +154,7 @@ it('withholds open refs, rejects mixed reads and publishes the same user event a
     },
     () => toolCallResponse('by-number', 'read_session_events', { seqs: [seq] }),
     toolCallResponse('by-turn', 'read_session_events', { turn: 2 }),
+    request => toolCallResponse('mixed-seqs', 'read_session_events', { seqs: [seq, Number(ref(request, 'user').split(':')[1])] }),
     textResponse('done'),
     () => toolCallResponse('prefix', 'list_session_events', { seq, through_seq: through }),
     () => toolCallResponse('current', 'list_session_events', { seq }),
@@ -165,29 +166,43 @@ it('withholds open refs, rejects mixed reads and publishes the same user event a
   await ask(agent, 'FIRST_PRIVATE')
   await ask(agent, 'CURRENT_TASK')
   await ask(agent, 'verify after closure')
-  expect(adapter.requests).toHaveLength(10)
+  expect(adapter.requests).toHaveLength(11)
   const open = JSON.parse(result(adapter.requests[2]!))
+  expect(open.turn_access).toMatchObject([{ turn: 2, access: 'unavailable', user_access: 'open' }])
   expect(open.open_turn).toBe(2)
   expect(open.events).toContainEqual(expect.objectContaining({ seq, access: 'hidden', details: {} }))
   expect(result(adapter.requests[2]!)).not.toContain('"ref":')
   expect(visible(adapter.requests[2]!)).toContain('CURRENT_TASK')
-  for (const request of adapter.requests.slice(3, 6)) {
+  for (const [request, index] of [[adapter.requests[3]!, 1], [adapter.requests[6]!, 0]] as const) {
+    const text = result(request)
+    expect(JSON.parse(text)).toMatchObject({
+      blocks: [{ turn: 1, content: 'FIRST_PRIVATE' }],
+      skipped: [{ index, turn: 2, reason: 'open' }],
+    })
+    expect(text).not.toContain('CURRENT_TASK')
+    expect(text).not.toContain(`2:${seq}:${seq}-user`)
+  }
+  for (const request of adapter.requests.slice(4, 6)) {
     const failed = request.messages.at(-1)
     expect(failed).toMatchObject({ role: 'tool', isError: true })
     expect(JSON.stringify(failed)).toMatch(/current|open/i)
+    expect(JSON.stringify(failed?.content)).toContain('2')
     expect(JSON.stringify(failed)).not.toMatch(/FIRST_PRIVATE|CURRENT_TASK/)
   }
   const failures = (await agent.session.readEvents()).filter(e => e.type === 'tool/result' && e.data.error)
-  expect(failures).toHaveLength(3)
+  expect(failures).toHaveLength(2)
   for (const event of failures) {
     if (event.type === 'tool/result') expect(event.data.error).toMatchObject({ name: 'ToolArgsError', code: 'INVALID_ARGS' })
   }
-  const prefix = JSON.parse(result(adapter.requests[7]!))
+  const prefix = JSON.parse(result(adapter.requests[8]!))
   expect(prefix).toMatchObject({ through_seq: through, open_turn: 2, events: [{ seq, access: 'hidden', details: {} }] })
   expect(prefix.events[0].ref).toBeFalsy()
-  const listed = JSON.parse(result(adapter.requests[8]!)).events[0]
+  expect(prefix.turn_access).toEqual(open.turn_access)
+  const current = JSON.parse(result(adapter.requests[9]!))
+  expect(current.turn_access).toMatchObject([{ turn: 2, access: 'readable', user_access: 'readable' }])
+  const listed = current.events[0]
   expect(listed).toMatchObject({ seq, access: 'text', ref: `2:${seq}:${seq}-user` })
-  expect(JSON.parse(result(adapter.requests[9]!)).blocks[0].content).toBe('CURRENT_TASK')
+  expect(JSON.parse(result(adapter.requests[10]!)).blocks[0].content).toBe('CURRENT_TASK')
 })
 
 it('seals tool metadata and results, excludes arguments and prevents recursive history reads', async () => {
@@ -278,12 +293,15 @@ it('revokes shadowed text and routes the old turn to its summary even with no au
     toolCallResponse('redirect', 'list_session_events', { seq }),
     request => toolCallResponse('follow', 'read_session_events', { refs: [JSON.parse(result(request)).summary_ref] }),
     toolCallResponse('original', 'read_session_events', { user_turns: [1] }),
+    toolCallResponse('batch', 'read_session_events', { user_turns: [1, 2] }),
+    toolCallResponse('preview', 'list_session_events', { turns: [1, 3], through_seq: through }),
     textResponse('done'),
   ])
   ctx.llm.registerAdapter(['after'], after)
   agent.model.select({ provider: 'after', model: 'mock' })
   await ask(agent, 'after')
-  expect(after.requests).toHaveLength(8)
+  expect(after.requests).toHaveLength(10)
+  expect(visible(after.requests[0]!)).toContain('summarized')
   expect(ref(after.requests[0]!, 'summary')).toMatch(/^0:/)
   expect(after.requests[1]!.messages.at(-1)).toMatchObject({ role: 'tool', isError: true })
   const hint = JSON.stringify(after.requests[1]!.messages.at(-1))
@@ -300,12 +318,21 @@ it('revokes shadowed text and routes the old turn to its summary even with no au
     expect(row.ref).toBeFalsy()
     expect(result(request)).not.toContain(old)
   }
-  expect(JSON.parse(result(after.requests[5]!)).summary_ref).toBe(ref(after.requests[0]!, 'summary'))
+  const summary = ref(after.requests[0]!, 'summary')
+  const directory = JSON.parse(result(after.requests[5]!))
+  expect(directory.summary_ref).toBe(summary)
+  expect(directory.turn_access).toMatchObject([{ turn: 1, access: 'summary', user_access: 'summarized', summary_ref: summary }])
   expect(JSON.parse(result(after.requests[6]!)).blocks[0].content).toBe('APPROVED_SUMMARY')
-  const replaced = after.requests[7]!.messages.at(-1)
-  expect(replaced).toMatchObject({ role: 'tool', isError: true })
-  expect(JSON.stringify(replaced)).toContain(ref(after.requests[0]!, 'summary'))
-  expect(JSON.stringify(replaced)).not.toMatch(/WITHDRAWN|APPROVED_SUMMARY/)
+  const skipped = [{ index: 0, turn: 1, reason: 'summarized', summary_ref: summary }]
+  expect(JSON.parse(result(after.requests[7]!))).toMatchObject({ blocks: [], skipped })
+  expect(JSON.parse(result(after.requests[8]!))).toMatchObject({ blocks: [{ turn: 2, content: 'before' }], skipped })
+  for (const request of after.requests.slice(7)) expect(result(request)).not.toMatch(/WITHDRAWN|APPROVED_SUMMARY/)
+  const preview = result(after.requests[9]!)
+  expect(JSON.parse(preview).turn_access[1]).toMatchObject({ turn: 3, user_access: 'unknown_turn' })
+  for (const text of [result(after.requests[4]!), preview]) {
+    expect(text).not.toContain(summary)
+    expect(text).not.toContain('summarized')
+  }
 })
 
 it('distinguishes a hidden host message from the readable user message in the same closed turn', async () => {
@@ -434,7 +461,7 @@ it('retains large fallback candidates across keyword segment boundaries', () => 
   expect([...index.candidates(['甲乙', 'foo'])]).toEqual([258, 257, 1])
 })
 
-it('rejects a mismatched batch without partial text and supports a separate lookup by user turn', async () => {
+it('skips a mismatched ref without guessing a replacement and supports a separate lookup by user turn', async () => {
   const adapter = new MockAdapter([
     textResponse('one'), textResponse('two'),
     request => {
@@ -456,13 +483,13 @@ it('rejects a mismatched batch without partial text and supports a separate look
   await ask(agent, 'FIRST_CODE')
   await ask(agent, '🍐SECOND_CODE')
   await ask(agent, 'read both')
-  const error = adapter.requests[3]!.messages.at(-1)
-  expect(error).toMatchObject({ role: 'tool', isError: true })
-  const message = error?.content[0]
-  if (message?.type !== 'text') throw new Error('Missing mismatch guidance')
-  expect(message.text).toContain('refs[1]')
-  expect(message.text).toContain('{"user_turns":[1,2]}')
-  expect(message.text).not.toMatch(/FIRST_CODE|SECOND_CODE|HOST_ONLY/)
+  const mixed = result(adapter.requests[3]!)
+  expect(JSON.parse(mixed)).toMatchObject({
+    blocks: [{ turn: 1, content: 'FIRST_CODE' }],
+    skipped: [{ index: 1, turn: 2, reason: 'reference_mismatch' }],
+  })
+  expect(mixed).not.toContain(ref(adapter.requests[2]!, 'assistant').replace('-assistant', '-user'))
+  expect(mixed).not.toMatch(/SECOND_CODE|HOST_ONLY/)
   expect(JSON.parse(result(adapter.requests[4]!)).blocks).toMatchObject([
     { turn: 1, content: 'FIRST_CODE', ref: ref(adapter.requests[1]!, 'user') },
     { turn: 2, content: '🍐SECOND_CODE', ref: ref(adapter.requests[2]!, 'user') },
@@ -473,18 +500,13 @@ it('rejects a mismatched batch without partial text and supports a separate look
   expect(JSON.parse(result(adapter.requests[6]!)).blocks[0]).toMatchObject({ content: 'SECOND_CODE', next_offset: null })
 })
 
-it('requires exact selection for multiple user messages and rejects open or invalid turn batches', async () => {
-  const invalid = [
-    { user_turns: [1, 2] }, { user_turns: [1, 3] }, { user_turns: [1, 99] },
-    { user_turns: [1, 1] }, { user_turns: [0] }, { user_turns: [] },
-    { user_turns: [1, 2, 3, 4, 5, 6, 7, 8, 9] }, { user_turns: [1, 2], offset: 1 },
-    { user_turns: [1], cursor: '1:0' }, { user_turns: [1], turn: 1 },
-    { user_turns: [1], seqs: [1] }, { user_turns: [1], refs: [] },
-    { refs: ['DO_NOT_ECHO'] }, { refs: ['1:99999:99999-user'] },
-  ]
+it('previews user access and reports every skipped turn in request order, even when none can be read', async () => {
+  const turns = [3, 2, 4, 99, 1]
   const adapter = new MockAdapter([
-    textResponse('one'), textResponse('two'),
-    ...invalid.map((args, i) => toolCallResponse('bad-' + i, 'read_session_events', args)),
+    textResponse('one'), textResponse('two'), textResponse('three'),
+    toolCallResponse('preview', 'list_session_events', { turns }),
+    toolCallResponse('mixed', 'read_session_events', { user_turns: turns }),
+    toolCallResponse('none', 'read_session_events', { user_turns: [2, 4, 99] }),
     textResponse('done'),
   ])
   const ctx = await boot(adapter, 0)
@@ -492,14 +514,91 @@ it('requires exact selection for multiple user messages and rejects open or inva
   await ask(agent, 'FIRST_CODE')
   agent.inject(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'OTHER_CODE' }] }))
   await ask(agent, 'SECOND_CODE')
+  await ask(agent, 'THIRD_CODE')
   await ask(agent, 'OPEN_CODE')
-  const errors = adapter.requests.slice(3).map(request => request.messages.at(-1))
-  expect(errors).toHaveLength(invalid.length)
+  const directory = visible(adapter.requests[3]!)
+  expect(directory).toContain('multiple_users')
+  expect(directory).toContain('open')
+  const preview = result(adapter.requests[4]!)
+  expect(JSON.parse(preview)).toMatchObject({
+    events: [],
+    turn_access: [
+      { turn: 3, access: 'readable', user_access: 'readable' },
+      { turn: 2, access: 'readable', user_access: 'multiple_users' },
+      { turn: 4, access: 'unavailable', user_access: 'open' },
+      { turn: 99, access: 'unavailable', user_access: 'unknown_turn' },
+      { turn: 1, access: 'readable', user_access: 'readable' },
+    ],
+  })
+  expect(preview).not.toMatch(/_CODE|\d+:\d+:\d+-user/)
+  const unavailable = [
+    { turn: 2, reason: 'multiple_users' }, { turn: 4, reason: 'open' }, { turn: 99, reason: 'unknown_turn' },
+  ]
+  const mixed = result(adapter.requests[5]!)
+  expect(JSON.parse(mixed)).toMatchObject({
+    blocks: [{ turn: 3, content: 'THIRD_CODE' }, { turn: 1, content: 'FIRST_CODE' }],
+    skipped: unavailable.map((item, i) => ({ ...item, index: i + 1 })),
+  })
+  expect(mixed).not.toMatch(/SECOND_CODE|OTHER_CODE|OPEN_CODE/)
+  const none = result(adapter.requests[6]!)
+  expect(JSON.parse(none)).toMatchObject({ blocks: [], skipped: unavailable.map((item, index) => ({ ...item, index })) })
+  expect(none).not.toMatch(/_CODE/)
+})
+
+it('rejects malformed selectors before attempting a partial read', async () => {
+  const invalid = [
+    { user_turns: [1, 1] }, { user_turns: [0] }, { user_turns: [] },
+    { user_turns: [1, 2, 3, 4, 5, 6, 7, 8, 9] }, { user_turns: [1, 2], offset: 1 },
+    { user_turns: [1], cursor: '1:0' }, { user_turns: [1], turn: 1 },
+    { user_turns: [1], seqs: [1] }, { user_turns: [1], refs: [] },
+    { refs: ['DO_NOT_ECHO'] }, { refs: ['1:99999:99999-user'] },
+  ]
+  const adapter = new MockAdapter([
+    textResponse('one'),
+    toolCallResponse('empty', 'list_session_events', { turns: [] }),
+    toolCallResponse('duplicate', 'list_session_events', { turns: [1, 1] }),
+    toolCallResponse('conflict', 'list_session_events', { turns: [1], seq: 1 }),
+    ...invalid.map((args, i) => toolCallResponse('bad-' + i, 'read_session_events', args)),
+    textResponse('done'),
+  ])
+  const ctx = await boot(adapter, 0)
+  const agent = await ctx.agentLoop.create(id('invalid'), options)
+  await ask(agent, 'FIRST_CODE')
+  await ask(agent, 'OPEN_CODE')
+  const errors = adapter.requests.slice(2).map(request => request.messages.at(-1))
+  expect(errors).toHaveLength(invalid.length + 3)
   for (const error of errors) {
     expect(error).toMatchObject({ role: 'tool', isError: true })
     expect(JSON.stringify(error)).not.toMatch(/_CODE|DO_NOT_ECHO/)
   }
-  expect(JSON.stringify(errors[0])).toContain('list_session_events')
-  expect(JSON.stringify(errors[1])).toMatch(/current|open/i)
   expect(JSON.stringify(errors.at(-1))).toContain('refs[0]')
+})
+
+it('keeps old failed ranges visible across eviction and bounds the directory for many failures', async () => {
+  const fail = (): never => { throw new Error('synthetic failure') }
+  const adapter = new MockAdapter([
+    fail, fail, ...Array.from({ length: 26 }, () => textResponse('ok')),
+    toolCallResponse('mixed', 'read_session_events', { user_turns: [1, 28, 2] }),
+    textResponse('done'),
+    ...Array.from({ length: 9 }, () => [fail, textResponse('ok')]).flat(),
+    toolCallResponse('older', 'list_session_events', { turns: [1, 28] }),
+    textResponse('done'),
+  ])
+  const ctx = await boot(adapter, 0)
+  const agent = await ctx.agentLoop.create(id('old-failures'), options)
+  for (let n = 1; n <= 28; n++) await ask(agent, 'sample-' + n)
+  await ask(agent, 'read')
+  expect(visible(adapter.requests[28]!)).toContain('1-2=failed')
+  expect(JSON.parse(result(adapter.requests[29]!))).toMatchObject({
+    blocks: [{ turn: 28, content: 'sample-28' }],
+    skipped: [{ index: 0, turn: 1, reason: 'failed' }, { index: 2, turn: 2, reason: 'failed' }],
+  })
+  for (let n = 0; n < 18; n++) await ask(agent, 'more')
+  await ask(agent, 'verify')
+  const directory = visible(adapter.requests.at(-2)!).split('\n').find(line => line.startsWith('Session events'))
+  expect(directory).toContain('older')
+  expect(directory!.length).toBeLessThanOrEqual(640)
+  expect(JSON.parse(result(adapter.requests.at(-1)!)).turn_access).toMatchObject([
+    { turn: 1, user_access: 'failed' }, { turn: 28, user_access: 'readable' },
+  ])
 })
