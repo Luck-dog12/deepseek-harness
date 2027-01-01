@@ -178,25 +178,27 @@ Runtime reminders, including a legacy refresh, append after existing messages an
 
 #### What the model sees
 
-The indexed driver appends committed events to a per-session turn directory and keyword index. Each request carries the system and host instructions, latest runtime context, cached completed turns, recent typed references, and the active turn with native tool calls and results. The directory appears after the cache so an advancing `through_seq` leaves tool schemas stable. The index is rebuilt from the log after resume or a surface replacement.
+The driver maintains a per-session turn directory and keyword index. It rebuilds them from the log after resume or a surface replacement. Each request carries system and host instructions, the latest runtime context, cached completed turns and native messages for the active turn. History tool definitions stay fixed. The driver sends no separate directory preview. The model uses cached history first and looks up only missing information. Results join the active turn alongside the same cache.
 
-To recall the user's words, call `read_session_events` with `{"user_turns":[18,19]}`. Supply one to eight distinct turn numbers. The directory flags recent turns to exclude and groups adjacent exclusions by reason. For an older turn or an unclear status, call `list_session_events` with `{"turns":[18,19]}` to check access without retrieving events. The `turn_access` entries also appear on ordinary event pages. Each entry distinguishes whole-turn `access` from `user_access`, which requires one readable user message in a closed turn.
+To recall the user's words, call `read_session_events` with `{"user_turns":[18,19]}`. Supply one to eight distinct turn numbers. If access is unclear, call `list_session_events` with `{"turns":[18,19]}` to check access without retrieving events. The `turn_access` entries also appear on ordinary event pages. Each entry distinguishes whole-turn `access` from `user_access`, which requires one readable user message in a closed turn.
 
 Batch reads return readable `blocks` in request order. Each `skipped` entry gives the zero-based input index, the turn if known, and the reason. An empty `blocks` array means every item was skipped. For `multiple_users`, list the turn and copy the desired refs. For `open`, use the current messages. For `summarized`, follow the visible `summary_ref`. A mismatched ref never selects a substitute. Invalid request parameters and individual unavailable event or whole-turn reads still raise errors.
 
 Use `list_session_events` with a turn or sequence number, `search_session_events` with space-separated keywords and `read_session_events` with up to eight exact refs. For example, `1:5:5-tooluse` returns safe call metadata and `1:6:6-toolresult` can return a successful tool's text. Public sequence numbers are the log position plus one. Turn zero denotes an event outside a turn. List pages use the same `through_seq`. Continue a text with `next_offset` or a turn with `next_cursor`.
 
+Call `list_session_events` to get the event boundary `through_seq`, total `turn_count` and `open_turn`. The current snapshot also reports estimated automatic cache usage in `cached_tokens` and the limit in `cache_budget_tokens`. Pages with an earlier boundary omit both cache fields.
+
 Only `text` and `metadata` entries include a `ref`. Hidden entries retain their position for pagination. A previous `through_seq` limits the page to that point in the log and cannot restore revoked text.
 
-The cache and read tools share visibility checks. They exclude reasoning blocks, raw call arguments, nested lookup results, failed turns and uncertain outcomes. A checkpoint can cover several turns. Its summary appears once, and old references cannot retrieve replaced content. For exact replay, call `await deriveRequestMessages(session)` on the log prefix ending at the request. `session.deriveMessages()` still returns the native projected surface for other consumers.
+The cache and read tools share visibility checks. They exclude reasoning blocks, raw call arguments, nested lookup results, failed turns and uncertain outcomes. A checkpoint can cover several turns. Its summary appears once, and old references cannot retrieve replaced content. Call `await deriveRequestMessages(session)` on the log prefix ending at the request to rebuild messages. Replay uses the current renderer, so older indexed sessions also omit the directory preview. `session.deriveMessages()` still returns the native projected surface for other consumers.
 
 #### Token effect
 
-The budget covers the history notice and serialized turns. Each costs one estimated token per three UTF-8 bytes, rounded up. The oldest whole turns leave first. An oversized newest turn clears the cache and stays searchable. Lookups do not change eviction order. Current work, instructions, the directory, recovery notices and schemas count separately.
+The budget covers the history notice and serialized turns. Each costs one estimated token per three UTF-8 bytes, rounded up. The oldest whole turns leave first. An oversized newest turn clears the cache and stays searchable. Lookups do not change eviction order. Current work, instructions, lookup results, recovery notices and schemas count separately.
 
 #### KV Cache effect
 
-A changed directory, eviction or replacement can shorten a reusable request prefix. The local budget does not measure provider cache hits.
+Lookup results follow the cached history within a turn. Advancing the event boundary leaves the history tool definitions unchanged and adds no directory message. Runtime context changes, eviction or surface replacement can still shorten a reusable request prefix. The local budget does not measure provider cache hits.
 
 ### Undispatched calls after cancellation
 

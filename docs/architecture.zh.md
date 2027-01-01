@@ -124,7 +124,7 @@ turn/end
 
 ## 会话日志
 
-会话日志是模型所见上下文的来源。标准组合通过每个 agent 独立的父目录、按轮先进先出的有界缓存和三个只读历史工具选择日志内容。当前轮保留原生消息与工具配对。目录只为同一快照允许工具查阅的记录提供[可读编号](../packages/core/agent-loop/README.zh.md#retained-message-history)。`request/context` 记录预算和事件上界，供 `deriveRequestMessages(session)` 回放。未配置该策略的驱动器和旧请求使用 `deriveMessages()` 的完整表层。每个 `assistant/message` 都嵌入产生其组装内容的精确紧凑带时间 stream；`assistant/attempt` 保留已到达 settlement 的失败、重试、取消与 stream error attempt，且不添加模型历史。fork、恢复、transcript（文本记录）、遥测与持久化都从这些持久 settlement 派生，实时 UI 增量则来自 `agent/assistant-stream`；如果进程在 settlement 前硬中断，则不会留下持久 attempt stream。
+标准组合根据会话日志构建请求。每个 agent 将按整轮先进先出的有界缓存与当前轮消息和配对的工具结果一起发送。三个定义固定的只读工具按需补查历史和会话状态。[目录编号](../packages/core/agent-loop/README.zh.md#retained-message-history)遵循当前快照的可见范围。`request/context` 记录预算和事件上界，供 `deriveRequestMessages(session)` 回放。未配置该策略的驱动器和旧请求使用 `deriveMessages()`。`assistant/message` 保留生成该消息的精确带时间流。`assistant/attempt` 单独记录已结算的失败、重试、取消与流错误，这些记录不会加入模型历史。分叉、恢复、文本记录、遥测与持久化都依赖已结算事件。界面通过 `agent/assistant-stream` 实时更新。进程在结算前崩溃时不会留下持久的尝试流。
 
 Session 消费方只了解当前逻辑格式。仅 header 的 `stat` 与 `list` 会重新扫描每个 Session 目录，选择数值最高的规范 generation，并在不加载事件或发布后继的情况下转换受支持的历史 header。已存储 Session 的 `open` 选择同一 generation，拒绝未来版本，或只 Decode 并组合一次构建时静态确定的相邻迁移链，再返回经过校验的当前逻辑事件。只读 open 直接使用这份内存结果，不发布后继；写 open 则先编码、校验并在未改变源的旁边排他发布最终版本命名的后继。未被后续事件封住的普通中断尾部仍由句柄消费方修复；只有在后续 `turn/start` 已经封住一种有限的已发布 restart 时，migration 才会插入缺失的 interrupted `turn/end`。JSONL v0 使用 `session.jsonl[.zstd]`，v1 及后续版本使用小写 `session.vN.jsonl[.zstd]`；已提交 generation 路径绝不重命名、替换或删除。JSONL provider 负责物理 framing、压缩、generation 选择与排他发布，每个相邻迁移包只负责一个 `vN -> vN+1` 步骤（[决策](../.agents/notes/implemented/architecture/2026-08-31-released-session-format-migrations.zh.md)）。
 

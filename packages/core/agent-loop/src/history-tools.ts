@@ -246,8 +246,9 @@ export function registerHistoryTools(ctx: Context, history: SessionHistory): voi
   }
   ctx.tools.register(defineTool({
     name: 'list_session_events', host: 'independent', isConcurrencySafe: () => true,
-    description: 'List events by turn or one seq. Only if access is unclear, pass turns to check it. In turn_access, access describes the whole turn '
-      + 'and user_access tells whether user_turns can read one user message. Skip hidden entries. '
+    description: 'Use cached history first. To locate missing events, list by turn or one seq. Pass turns to check access alone. '
+      + 'Current pages report the turn count, open turn, cached_tokens and cache_budget_tokens. '
+      + 'In turn_access, access describes the whole turn and user_access covers user_turns. Skip hidden entries. '
       + 'Use current messages for the open turn and summary_ref for replaced history. Page with next_start_seq and the same through_seq.',
     parameters: {
       turns: { type: 'array', items: { type: 'integer' }, description: 'Check 1–8 distinct turns without reading any events.' },
@@ -262,7 +263,7 @@ export function registerHistoryTools(ctx: Context, history: SessionHistory): voi
   }))
   ctx.tools.register(defineTool({
     name: 'search_session_events', host: 'independent', isConcurrencySafe: () => true,
-    description: 'Find earlier text and refs by up to 12 space-separated literal keywords. All must match, ignoring case. Newest first.',
+    description: 'Find missing history and refs by up to 12 space-separated literal keywords. All must match, ignoring case. Newest first.',
     parameters: { query: { type: 'string', required: true }, limit: { type: 'integer', description: '1–16, default 8' } },
     output,
     async execute(args, exec) {
@@ -271,8 +272,9 @@ export function registerHistoryTools(ctx: Context, history: SessionHistory): voi
   }))
   ctx.tools.register(defineTool({
     name: 'read_session_events', host: 'independent', isConcurrencySafe: () => true,
-    description: 'Read missing history. For user messages in known turns, prefer user_turns. Otherwise use one closed turn, up to 8 text seqs or up to 8 refs. '
-      + 'Copy exact readable refs from the directory, list or search. Never guess refs or request hidden entries. '
+    description: 'Reuse cached history and read only missing information. Use user_turns directly for user messages in known turns. '
+      + 'Otherwise use one closed turn, up to 8 text seqs or up to 8 exact refs copied from cached history, list or search. '
+      + 'Never guess refs or request hidden entries. '
       + 'Use blocks and check skipped for turns and reasons. Do not retry unchanged. Use current messages for open, '
       + 'summary_ref for summarized, or list the turn for multiple_users. Continue with next_offset or next_cursor.',
     parameters: {

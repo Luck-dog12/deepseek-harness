@@ -71,9 +71,9 @@ function result(request: GenerateOptions) {
 }
 
 function ref(request: GenerateOptions, tag: string) {
-  const match = visible(request).match(new RegExp('[0-9]+:[0-9]+:[0-9]+-' + tag))
+  const match = visible(request).match(new RegExp('[0-9]+:[0-9]+:[0-9]+-' + tag, 'g'))?.at(-1)
   if (!match) throw new Error('No reference for ' + tag)
-  return match[0]
+  return match
 }
 
 it('exposes typed refs, preserves static tools and replays the same model input from committed events', async () => {
@@ -86,6 +86,7 @@ it('exposes typed refs, preserves static tools and replays the same model input 
   const [one, two] = adapter.requests
   expect(one!.tools?.map(t => t.name)).toEqual(expect.arrayContaining(['list_session_events', 'read_session_events', 'search_session_events']))
   expect(one!.tools).toEqual(two!.tools)
+  expect(one!.messages.map(m => m.source?.kind)).toEqual(['system-prompt', 'user'])
   expect(visible(two!)).toContain('AZURE-739')
   expect(visible(two!)).toContain('first answer')
   expect(ref(two!, 'user')).toMatch(/^1:(\d+):\1-user$/)
@@ -93,7 +94,6 @@ it('exposes typed refs, preserves static tools and replays the same model input 
   expect(two!.messages.map(m => m.source?.kind)).toMatchInlineSnapshot(`
     [
       "system-prompt",
-      "session-history",
       "session-history",
       "user",
     ]
@@ -103,6 +103,37 @@ it('exposes typed refs, preserves static tools and replays the same model input 
     const rebuilt = await createDetachedSession(ctx, { id: id('copy-' + i), seed: events.slice(0, event.seq) })
     expect(await deriveRequestMessages(rebuilt)).toEqual(adapter.requests[i]!.messages)
   }
+})
+
+it('retains the cached prefix and adds only the requested missing text on the next step', async () => {
+  const adapter = new MockAdapter([
+    textResponse('ok'), textResponse('ok'),
+    toolCallResponse('read', 'read_session_events', { user_turns: [1], max_chars: 12 }),
+    toolCallResponse('check', 'list_session_events', { turns: [1, 2, 3] }),
+    textResponse('done'), textResponse('done'),
+  ])
+  const ctx = await boot(adapter, 240)
+  const agent = await ctx.agentLoop.create(id('prefix'), options)
+  await ask(agent, 'COLD_ID_7350' + 'x'.repeat(1024))
+  await ask(agent, 'WARM_ID_8361')
+  await ask(agent, 'compare both')
+  await ask(agent, 'next')
+  expect(adapter.requests).toHaveLength(6)
+  expect(new Set(adapter.requests.map(r => JSON.stringify(r.tools))).size).toBe(1)
+  const before = adapter.requests[2]!
+  const after = adapter.requests[3]!
+  expect(before.messages.map(m => m.source?.kind)).toEqual(['system-prompt', 'session-history', 'user'])
+  expect(visible(before)).not.toMatch(/COLD_ID|through_seq|Recent readable refs|1:\d+:\d+-user/)
+  expect(visible(before)).toContain('WARM_ID_8361')
+  expect(after.messages.slice(0, before.messages.length).map(m => m.content)).toEqual(before.messages.map(m => m.content))
+  expect(visible(after).match(/WARM_ID_8361/g)).toHaveLength(1)
+  expect(visible(after).match(/COLD_ID_7350/g)).toHaveLength(1)
+  expect(JSON.parse(result(after)).blocks[0]).toMatchObject({ turn: 1, content: 'COLD_ID_7350', next_offset: 12 })
+  const status = JSON.parse(result(adapter.requests[4]!))
+  expect(status).toMatchObject({ events: [], turn_count: 3, open_turn: 3, cache_budget_tokens: 240 })
+  expect(status.cached_tokens).toBeGreaterThan(0)
+  expect(status.cached_tokens).toBeLessThanOrEqual(240)
+  expect(visible(adapter.requests[5]!)).not.toMatch(/COLD_ID|cached_tokens|turn_access/)
 })
 
 it('supports cold read, Unicode offsets, keyword intersections and a fixed list watermark', async () => {
@@ -135,7 +166,11 @@ it('supports cold read, Unicode offsets, keyword intersections and a fixed list 
   await ask(agent, '🍐队列 Red')
   await ask(agent, 'check history')
   expect(adapter.requests).toHaveLength(7)
-  expect(visible(adapter.requests[1]!)).not.toContain('Red')
+  expect(adapter.requests[1]!.messages.map(m => m.source?.kind)).toEqual(['system-prompt', 'user'])
+  expect(visible(adapter.requests[1]!)).not.toMatch(/Red|through_seq|\d+:\d+:\d+-user/)
+  expect(JSON.parse(result(adapter.requests[2]!))).toMatchObject({ cached_tokens: 0, cache_budget_tokens: 0 })
+  expect(JSON.parse(result(adapter.requests[3]!))).not.toHaveProperty('cached_tokens')
+  expect(JSON.parse(result(adapter.requests[3]!))).not.toHaveProperty('cache_budget_tokens')
   expect(result(adapter.requests.at(-1)!)).toContain('列 Red')
   expect(adapter.requests.at(-1)!.messages.filter(m => m.role === 'tool')).toHaveLength(5)
 })
@@ -161,7 +196,7 @@ it('skips open events in batches and publishes them only after the turn closes',
     request => toolCallResponse('read', 'read_session_events', { refs: [JSON.parse(result(request)).events[0].ref] }),
     textResponse('ok'),
   ])
-  const ctx = await boot(adapter, 0)
+  const ctx = await boot(adapter)
   const agent = await ctx.agentLoop.create(id('visibility'), options)
   await ask(agent, 'FIRST_PRIVATE')
   await ask(agent, 'CURRENT_TASK')
@@ -208,6 +243,7 @@ it('skips open events in batches and publishes them only after the turn closes',
 it('seals tool metadata and results, excludes arguments and prevents recursive history reads', async () => {
   const adapter = new MockAdapter([
     toolCallResponse('call', 'echo', { text: 'SECRET_ARGUMENT' }), textResponse('finished'),
+    toolCallResponse('list', 'list_session_events', { turn: 1 }),
     request => toolCallResponse('read', 'read_session_events', { refs: [ref(request, 'tooluse'), ref(request, 'toolresult')] }),
     textResponse('recalled'), toolCallResponse('again', 'read_session_events', { turn: 2 }), textResponse('done'),
   ])
@@ -220,13 +256,13 @@ it('seals tool metadata and results, excludes arguments and prevents recursive h
   await ask(agent, 'check')
   await ask(agent, 'recall')
   await ask(agent, 'again')
-  expect(adapter.requests).toHaveLength(6)
+  expect(adapter.requests).toHaveLength(7)
   expect(visible(adapter.requests[2]!)).toContain('PUBLIC_RESULT')
   expect(JSON.stringify(adapter.requests[2]!.messages)).not.toContain('SECRET_ARGUMENT')
-  const blocks = JSON.parse(result(adapter.requests[3]!)).blocks
+  const blocks = JSON.parse(result(adapter.requests[4]!)).blocks
   expect(blocks[0]).toMatchObject({ access: 'metadata', content: '', details: { tool_name: 'echo' } })
   expect(blocks[1].content).toBe('PUBLIC_RESULT')
-  expect(result(adapter.requests[5]!)).not.toContain('PUBLIC_RESULT')
+  expect(result(adapter.requests[6]!)).not.toContain('PUBLIC_RESULT')
 })
 
 it('evicts complete turns and keeps an oversized entry available only via lookup', async () => {
@@ -270,12 +306,14 @@ it('rejects a forged ref and does not cross session boundaries after disk resume
 })
 
 it('revokes shadowed text and routes the old turn to its summary even with no automatic history', async () => {
-  const adapter = new MockAdapter([textResponse('old answer'), textResponse('ok')])
+  const adapter = new MockAdapter([
+    textResponse('old answer'), toolCallResponse('list', 'list_session_events', { turn: 1 }), textResponse('ok'),
+  ])
   const ctx = await boot(adapter, 0)
   const agent = await ctx.agentLoop.create(id('replaced'), options)
   await ask(agent, 'WITHDRAWN')
   await ask(agent, 'before')
-  const old = ref(adapter.requests[1]!, 'user')
+  const old = ref(adapter.requests[2]!, 'user')
   const seq = Number(old.split(':')[1])
   const through = agent.session.seq
   const nodes = agent.session.surface.nodes
@@ -301,12 +339,13 @@ it('revokes shadowed text and routes the old turn to its summary even with no au
   agent.model.select({ provider: 'after', model: 'mock' })
   await ask(agent, 'after')
   expect(after.requests).toHaveLength(10)
-  expect(visible(after.requests[0]!)).toContain('summarized')
-  expect(ref(after.requests[0]!, 'summary')).toMatch(/^0:/)
+  expect(visible(after.requests[0]!)).not.toMatch(/summarized|\d+-summary|WITHDRAWN/)
+  const summary = JSON.parse(result(after.requests[5]!)).summary_ref
+  expect(summary).toMatch(/^0:\d+:\d+-summary$/)
   expect(after.requests[1]!.messages.at(-1)).toMatchObject({ role: 'tool', isError: true })
   const hint = JSON.stringify(after.requests[1]!.messages.at(-1))
   expect(hint).toContain('summary_ref')
-  expect(hint).toContain(ref(after.requests[0]!, 'summary'))
+  expect(hint).toContain(summary)
   expect(hint).not.toContain('WITHDRAWN')
   expect(JSON.parse(result(after.requests[2]!)).hits).toEqual([])
   expect(result(after.requests[3]!)).toContain('APPROVED_SUMMARY')
@@ -318,9 +357,7 @@ it('revokes shadowed text and routes the old turn to its summary even with no au
     expect(row.ref).toBeFalsy()
     expect(result(request)).not.toContain(old)
   }
-  const summary = ref(after.requests[0]!, 'summary')
   const directory = JSON.parse(result(after.requests[5]!))
-  expect(directory.summary_ref).toBe(summary)
   expect(directory.turn_access).toMatchObject([{ turn: 1, access: 'summary', user_access: 'summarized', summary_ref: summary }])
   expect(JSON.parse(result(after.requests[6]!)).blocks[0].content).toBe('APPROVED_SUMMARY')
   const skipped = [{ index: 0, turn: 1, reason: 'summarized', summary_ref: summary }]
@@ -474,7 +511,7 @@ it('skips a mismatched ref without guessing a replacement and supports a separat
     toolCallResponse('continue', 'read_session_events', { user_turns: [2], offset: 1 }),
     textResponse('done'),
   ])
-  const ctx = await boot(adapter, 0)
+  const ctx = await boot(adapter)
   const agent = await ctx.agentLoop.create(id('user-turns'), options)
   agent.inject(createUserMessage({
     source: { kind: 'test-policy', form: 'instructions' },
@@ -516,9 +553,7 @@ it('previews user access and reports every skipped turn in request order, even w
   await ask(agent, 'SECOND_CODE')
   await ask(agent, 'THIRD_CODE')
   await ask(agent, 'OPEN_CODE')
-  const directory = visible(adapter.requests[3]!)
-  expect(directory).toContain('multiple_users')
-  expect(directory).toContain('open')
+  expect(visible(adapter.requests[3]!)).not.toMatch(/multiple_users|through_seq|4=open/)
   const preview = result(adapter.requests[4]!)
   expect(JSON.parse(preview)).toMatchObject({
     events: [],
@@ -574,7 +609,7 @@ it('rejects malformed selectors before attempting a partial read', async () => {
   expect(JSON.stringify(errors.at(-1))).toContain('refs[0]')
 })
 
-it('keeps old failed ranges visible across eviction and bounds the directory for many failures', async () => {
+it('reports old failures only on explicit lookup and keeps the same tools across failures', async () => {
   const fail = (): never => { throw new Error('synthetic failure') }
   const adapter = new MockAdapter([
     fail, fail, ...Array.from({ length: 26 }, () => textResponse('ok')),
@@ -588,16 +623,15 @@ it('keeps old failed ranges visible across eviction and bounds the directory for
   const agent = await ctx.agentLoop.create(id('old-failures'), options)
   for (let n = 1; n <= 28; n++) await ask(agent, 'sample-' + n)
   await ask(agent, 'read')
-  expect(visible(adapter.requests[28]!)).toContain('1-2=failed')
+  expect(visible(adapter.requests[28]!)).not.toMatch(/=failed|through_seq/)
   expect(JSON.parse(result(adapter.requests[29]!))).toMatchObject({
     blocks: [{ turn: 28, content: 'sample-28' }],
     skipped: [{ index: 0, turn: 1, reason: 'failed' }, { index: 2, turn: 2, reason: 'failed' }],
   })
   for (let n = 0; n < 18; n++) await ask(agent, 'more')
   await ask(agent, 'verify')
-  const directory = visible(adapter.requests.at(-2)!).split('\n').find(line => line.startsWith('Session events'))
-  expect(directory).toContain('older')
-  expect(directory!.length).toBeLessThanOrEqual(640)
+  expect(new Set(adapter.requests.map(r => JSON.stringify(r.tools))).size).toBe(1)
+  expect(adapter.requests.at(-2)!.messages.map(m => m.source?.kind)).toEqual(['system-prompt', 'user'])
   expect(JSON.parse(result(adapter.requests.at(-1)!)).turn_access).toMatchObject([
     { turn: 1, user_access: 'failed' }, { turn: 28, user_access: 'readable' },
   ])

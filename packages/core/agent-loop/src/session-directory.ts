@@ -47,8 +47,6 @@ type UserTurn =
   | { turn: number; reason: 'summarized'; summary_ref: string }
   | { turn: number; reason: 'open' | 'unknown_turn' | 'uncertain' | 'failed' | 'no_user_text' | 'multiple_users' | 'hidden' }
 
-interface SkippedRange { first: number; last: number; reason: Exclude<UserTurn['reason'], 'readable'> }
-
 function eligible(parent: Parent): boolean {
   return !parent.uncertain && ['completed', 'max-tokens', 'forked'].includes(parent.status)
 }
@@ -89,9 +87,6 @@ export class SessionDirectory {
   private readonly covered = new Map<number, Set<number>>()
   private readonly readable = new Map<number, HistoryRow>()
   private readonly keywords = new HistoryKeywords()
-  private readonly recent: number[] = []
-  private readonly skippedRanges: SkippedRange[] = []
-  private olderSkipped = false
   private readonly cache: CachedTurn[] = []
   private cacheCost = 0
   private readonly pinned: Message[] = []
@@ -198,10 +193,16 @@ export class SessionDirectory {
   }
 
   /** @param through - inclusive list pagination watermark.
-   * @returns parent count and open turn at that watermark.
+   * @returns turn metadata at that watermark, plus automatic cache usage for the current request only.
    */
   boundary(through: number) {
-    if (through === this.through) return { turn_count: this.parents.size, open_turn: this.open?.turn ?? null }
+    if (through === this.through) {
+      return {
+        turn_count: this.parents.size, open_turn: this.open?.turn ?? null,
+        cached_tokens: this.cache.length ? this.cacheCost + tokens(notice) : 0,
+        cache_budget_tokens: this.budget,
+      }
+    }
     let count = 0
     let open: number | null = null
     for (const parent of this.parents.values()) {
@@ -304,21 +305,7 @@ export class SessionDirectory {
       } else this.admit(row, message)
     }
     this.projected = nodes.length
-    for (const parent of closed) {
-      this.seal(parent)
-      const { turn, reason } = this.userTurn(parent.turn)
-      if (reason === 'readable') continue
-      const range = this.skippedRanges.at(-1)
-      if (range && range.reason === reason && range.last + 1 === turn) {
-        range.last = turn
-      } else {
-        this.skippedRanges.push({ first: turn, last: turn, reason })
-        if (this.skippedRanges.length > 8) {
-          this.skippedRanges.shift()
-          this.olderSkipped = true
-        }
-      }
-    }
+    for (const parent of closed) this.seal(parent)
   }
 
   private admit(row: HistoryRow, message: Message): void {
@@ -398,8 +385,6 @@ export class SessionDirectory {
         }
         this.keywords.add(seq, row.content)
         seqs.push(seq)
-        this.recent.push(seq)
-        if (this.recent.length > 24) this.recent.shift()
       }
     }
     if (seqs.length && this.budget > 0) this.enqueue(parent.turn, seqs)
@@ -429,45 +414,11 @@ export class SessionDirectory {
     while (this.cacheCost > limit) this.cacheCost -= this.cache.shift()?.cost ?? 0
   }
 
-  private skippedText(): string {
-    // The open turn can become readable on the next step. Never retain it in the closed ranges.
-    let text = this.open ? this.open.turn + '=open' : ''
-    let omitted = this.olderSkipped
-    for (const { first, last, reason } of this.skippedRanges.toReversed()) {
-      const turns = first === last ? String(first) : first + '-' + last
-      const next = (text ? ' ' : '') + turns + '=' + reason
-      if (text.length + next.length > 200) {
-        omitted = true
-        break
-      }
-      text += next
-    }
-    if (!text) return ''
-    return ' Exclude from user_turns: ' + text
-      + (omitted ? ' (older exclusions omitted, check with list_session_events).' : '. Read other known turns directly.')
-  }
-
-  private directoryText(): string {
-    const cost = this.cache.length ? this.cacheCost + tokens(notice) : 0
-    let text = 'Session events through_seq=' + this.through + ', turns=' + this.parents.size +
-      ', history ~' + cost + ' tokens.' + this.skippedText() + ' Recent readable refs (newest first):'
-    for (const seq of this.recent.toReversed()) {
-      const row = this.read(seq)
-      const call = row.details['call_seq']
-      let next = ' ' + row.ref
-      if (typeof call === 'number' && this.readable.has(call)) next += ' ' + this.read(call).ref
-      if (text.length + next.length > 640) break
-      text += next
-    }
-    return text
-  }
-
   /** @returns deterministic model input with native messages for the active turn. */
   messages(): Message[] {
     const result = [...this.pinned]
     if (this.runtime) result.push(this.runtime)
     if (this.cache.length) result.push(recall('history-' + this.through, notice + this.cache.map(item => item.text).join('')))
-    result.push(recall('directory-' + this.through, this.directoryText()))
     if (this.unknownOutcome !== undefined) {
       result.push(recall('recovery-' + this.through, 'A tool outcome in turn ' + this.unknownOutcome +
         ' is unknown. Verify the external state before retrying an action.'))
